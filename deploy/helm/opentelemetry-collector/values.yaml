@@ -1,0 +1,165 @@
+# opentelemetry-collector (contrib) values — 실습용 단일 Collector
+#
+# 차트: open-telemetry/opentelemetry-collector 0.152.0
+# 모드: deployment (1 replica)
+# 이미지: contrib (default — Tempo/Loki 등 추가 exporter 포함)
+#
+# 데이터 흐름
+#   앱 ─OTLP(gRPC 4317 / HTTP 4318)─▶ Collector
+#       traces  ─▶ otlp/tempo ─▶ tempo.observability:4317
+#       logs    ─▶ otlphttp/loki ─▶ loki.observability:3100/otlp
+#       metrics ─▶ prometheus exporter (:8889) ◀── kps Prometheus가 ServiceMonitor 로 scrape
+#
+# 메트릭은 push 가 아니라 pull 방식. Collector 의 prometheus exporter 가 8889 에 노출하고
+# 본 차트가 생성하는 ServiceMonitor 를 kps 의 Prometheus 가 자동 발견해 가져간다.
+# (kps values 의 serviceMonitorSelectorNilUsesHelmValues=false 라서 release label 매칭 불필요)
+
+mode: deployment
+replicaCount: 1
+
+# contrib 이미지 명시 — 차트 0.110+ 부터 image.repository 를 반드시 지정해야 한다.
+# Tempo OTLP / Loki OTLP HTTP / prometheus exporter 가 모두 contrib 에 포함되어 있다.
+# tag 는 비워두면 차트의 appVersion 을 사용 (현재 0.150.1).
+image:
+  repository: otel/opentelemetry-collector-contrib
+  tag: ""
+# contrib 이미지의 entrypoint 는 'otelcol-contrib' (core 이미지는 'otelcol').
+# 차트 default 가 contrib 기준이라 비워둬도 되지만 명시해 둔다.
+command:
+  name: otelcol-contrib
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 512Mi
+  requests:
+    cpu: 100m
+    memory: 256Mi
+
+# 컬렉터 자체 telemetry(8888) + prometheus exporter(8889) 노출
+ports:
+  otlp:
+    enabled: true
+    containerPort: 4317
+    servicePort: 4317
+    protocol: TCP
+    appProtocol: grpc
+  otlp-http:
+    enabled: true
+    containerPort: 4318
+    servicePort: 4318
+    protocol: TCP
+  # 사용하지 않는 receiver 포트는 비활성화 (jaeger / zipkin)
+  jaeger-compact:
+    enabled: false
+  jaeger-thrift:
+    enabled: false
+  jaeger-grpc:
+    enabled: false
+  zipkin:
+    enabled: false
+  # Collector 내부 telemetry (Go runtime, receiver/exporter 통계)
+  metrics:
+    enabled: true
+    containerPort: 8888
+    servicePort: 8888
+    protocol: TCP
+  # OTLP 메트릭을 Prometheus 포맷으로 노출 (앱이 보낸 메트릭이 여기로 나간다)
+  prom-exp:
+    enabled: true
+    containerPort: 8889
+    servicePort: 8889
+    protocol: TCP
+
+service:
+  type: ClusterIP
+
+# Prometheus Operator (kps) 가 자동 발견하도록 ServiceMonitor 생성.
+# kps values 가 serviceMonitorSelectorNilUsesHelmValues=false 이므로 별도 label 불필요.
+serviceMonitor:
+  enabled: true
+  metricsEndpoints:
+    - port: metrics       # 8888 — collector 자체 telemetry
+      interval: 15s
+    - port: prom-exp      # 8889 — 앱 메트릭 (OTLP → prometheus exporter)
+      interval: 15s
+
+# 클러스터 메타데이터 부착 등은 추후 필요 시 활성화 (지금은 단순한 라우팅만)
+presets:
+  logsCollection:
+    enabled: false
+  hostMetrics:
+    enabled: false
+  kubernetesAttributes:
+    enabled: false
+  kubeletMetrics:
+    enabled: false
+  kubernetesEvents:
+    enabled: false
+  clusterMetrics:
+    enabled: false
+
+# Collector 파이프라인 정의
+config:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: ${env:MY_POD_IP}:4317
+        http:
+          endpoint: ${env:MY_POD_IP}:4318
+    # 차트 default 의 jaeger / zipkin / prometheus(self-scrape) receiver 는 제거하기 위해
+    # 아래에서 service.pipelines 에 포함하지 않는다.
+    # (helm subchart 가 아니므로 receivers 자체는 그대로 두어도 무방하지만 명시적으로 단순화)
+
+  processors:
+    batch:
+      send_batch_size: 1024
+      timeout: 5s
+    memory_limiter:
+      check_interval: 5s
+      limit_percentage: 80
+      spike_limit_percentage: 25
+    # 모든 신호에 cluster 식별자 부착
+    resource:
+      attributes:
+        - key: k8s.cluster.name
+          value: docker-desktop
+          action: upsert
+
+  exporters:
+    debug:
+      verbosity: basic
+    # Trace → Tempo (OTLP gRPC)
+    otlp/tempo:
+      endpoint: tempo.observability.svc.cluster.local:4317
+      tls:
+        insecure: true
+    # Log → Loki (OTLP HTTP). Loki 3.x 부터 /otlp 엔드포인트 지원.
+    # auth_enabled=false 라 X-Scope-OrgID 없이도 동작 (tenant=fake).
+    otlphttp/loki:
+      endpoint: http://loki.observability.svc.cluster.local:3100/otlp
+    # Metric → 8889 에 Prometheus 포맷으로 노출 (Prometheus가 ServiceMonitor 로 pull)
+    prometheus:
+      endpoint: ${env:MY_POD_IP}:8889
+      send_timestamps: true
+      metric_expiration: 5m
+      resource_to_telemetry_conversion:
+        enabled: true
+
+  service:
+    extensions:
+      - health_check
+    pipelines:
+      traces:
+        receivers: [otlp]
+        processors: [memory_limiter, resource, batch]
+        exporters: [otlp/tempo, debug]
+      metrics:
+        receivers: [otlp]
+        processors: [memory_limiter, resource, batch]
+        exporters: [prometheus, debug]
+      logs:
+        receivers: [otlp]
+        processors: [memory_limiter, resource, batch]
+        exporters: [otlphttp/loki, debug]

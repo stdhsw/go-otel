@@ -1,0 +1,222 @@
+# kube-prometheus-stack values (실습용)
+#
+# 이 차트는 Prometheus Operator + Prometheus + Alertmanager + Grafana + 각종 Exporter를
+# 한 번에 설치한다. 본 실습에서는 Prometheus와 Grafana만 적극적으로 활용하므로,
+# Alertmanager/Exporter/Rule은 리소스 절약을 위해 최소화하거나 비활성화한다.
+#
+# 네임스페이스: observability
+# 설치 예시:
+#   helm upgrade --install kps prometheus-community/kube-prometheus-stack \
+#     -n observability -f deploy/helm/kube-prometheus-stack/values.yaml
+
+# ----------------------------------------------------------------------------
+# CRD
+# ----------------------------------------------------------------------------
+# CRD는 차트가 직접 설치하도록 둔다. (기본값 true)
+# 여러 릴리스를 같은 클러스터에 올릴 경우 충돌을 막기 위해 false로 두고 별도 관리할 수 있으나
+# 실습에서는 단일 릴리스이므로 기본값 그대로 사용.
+
+# ----------------------------------------------------------------------------
+# Prometheus Operator
+# ----------------------------------------------------------------------------
+prometheusOperator:
+  # Operator 자체는 가볍게 돌린다.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+  # Admission webhook은 PrometheusRule 검증용인데 실습에서는 룰을 거의 안 쓰므로 비활성화
+  admissionWebhooks:
+    enabled: false
+    patch:
+      enabled: false
+  tls:
+    enabled: false
+
+# ----------------------------------------------------------------------------
+# Prometheus
+# ----------------------------------------------------------------------------
+prometheus:
+  enabled: true
+
+  # 외부 접근 — minikube 환경에서 브라우저로 바로 접근
+  #   URL: http://$(minikube -p go-otel ip):30090
+  service:
+    type: NodePort
+    port: 9090
+    nodePort: 30090
+
+  prometheusSpec:
+    # OpenTelemetry Collector가 prometheusremotewrite exporter로 메트릭을 푸시한다.
+    # remote-write receiver 기능을 켜야 Collector로부터 수신이 가능하다.
+    enableRemoteWriteReceiver: true
+
+    # 모든 네임스페이스의 ServiceMonitor/PodMonitor를 감시하도록 개방.
+    # 실습이므로 네임스페이스 셀렉터는 넓게 둔다.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    probeSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+
+    # 데이터 보존 — 실습용으로 짧게
+    retention: 2d
+    retentionSize: "2GB"
+
+    # 리소스 — minikube 8c/16GB 환경 기준 소규모
+    resources:
+      requests:
+        cpu: 100m
+        memory: 512Mi
+      limits:
+        cpu: 1000m
+        memory: 2Gi
+
+    # 스토리지 — 실습이므로 emptyDir 사용 (Pod 재시작 시 초기화됨)
+    # 필요 시 아래 storageSpec으로 교체
+    # storageSpec:
+    #   volumeClaimTemplate:
+    #     spec:
+    #       accessModes: ["ReadWriteOnce"]
+    #       resources:
+    #         requests:
+    #           storage: 5Gi
+
+# ----------------------------------------------------------------------------
+# Alertmanager
+# ----------------------------------------------------------------------------
+alertmanager:
+  # 알림 실습이 목적이 아니므로 비활성화
+  enabled: false
+
+# ----------------------------------------------------------------------------
+# Exporter / kube-state-metrics
+# ----------------------------------------------------------------------------
+# 클러스터 메트릭은 살려두되, 실습 부담을 줄이려면 필요 없는 exporter는 꺼도 된다.
+nodeExporter:
+  enabled: true
+kubeStateMetrics:
+  enabled: true
+
+# ----------------------------------------------------------------------------
+# 기본 제공 scrape job / rule
+# ----------------------------------------------------------------------------
+# minikube 환경에서는 제어 평면 컴포넌트(scheduler/controller-manager/etcd/kube-proxy)에
+# 접근이 어렵거나 의미가 없으므로 꺼둔다.
+kubeApiServer:
+  enabled: true
+kubelet:
+  enabled: true
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeProxy:
+  enabled: false
+kubeEtcd:
+  enabled: false
+coreDns:
+  enabled: true
+
+# 기본 규칙(alerting rule) 중 제어 평면 관련 것들은 비활성화
+defaultRules:
+  create: true
+  rules:
+    kubeControllerManager: false
+    kubeScheduler: false
+    kubeProxy: false
+    etcd: false
+
+# ----------------------------------------------------------------------------
+# Grafana
+# ----------------------------------------------------------------------------
+grafana:
+  enabled: true
+
+  # 실습용 고정 admin 계정
+  adminUser: admin
+  adminPassword: admin
+
+  # 리소스
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+  # 데이터 영속성 — 실습이므로 끔 (대시보드는 provisioning으로 재생성)
+  persistence:
+    enabled: false
+
+  # 외부 접근 — minikube 환경에서 브라우저로 바로 접근
+  #   URL: http://$(minikube -p go-otel ip):30080
+  service:
+    type: NodePort
+    port: 80
+    nodePort: 30080
+
+  # Datasource provisioning
+  # Tempo/Loki/Prometheus를 Grafana 기동 시 자동 등록한다.
+  # 각 datasource의 uid를 명시적으로 박아두어 correlation(점프) 참조가 안정적으로 매칭되게 한다.
+  # - Prometheus: kube-prometheus-stack이 같은 릴리스(kps)에서 만든 Service 사용
+  # - Tempo: tempo 차트의 HTTP query API 포트는 3200 (3100 아님 주의)
+  # - Loki: loki 차트의 HTTP push/query 포트는 3100
+  datasources:
+    datasources.yaml:
+      apiVersion: 1
+      datasources:
+        - name: Prometheus
+          uid: prometheus
+          type: prometheus
+          access: proxy
+          url: http://kps-kube-prometheus-stack-prometheus.observability.svc:9090
+          isDefault: true
+          editable: true
+        - name: Tempo
+          uid: tempo
+          type: tempo
+          access: proxy
+          url: http://tempo.observability.svc:3200
+          editable: true
+          jsonData:
+            # Tempo → Loki 로그 점프 (correlation 실습용)
+            tracesToLogsV2:
+              datasourceUid: loki
+              filterByTraceID: true
+              spanStartTimeShift: "-1h"
+              spanEndTimeShift: "1h"
+            # Tempo → Prometheus 메트릭 점프
+            tracesToMetrics:
+              datasourceUid: prometheus
+            serviceMap:
+              datasourceUid: prometheus
+            nodeGraph:
+              enabled: true
+        - name: Loki
+          uid: loki
+          type: loki
+          access: proxy
+          url: http://loki.observability.svc:3100
+          editable: true
+          jsonData:
+            # Loki → Tempo trace 점프
+            derivedFields:
+              - datasourceUid: tempo
+                matcherRegex: "trace_id=(\\w+)"
+                name: TraceID
+                url: "$${__value.raw}"
+
+  # 대시보드 provisioning 경로 — 이후 Phase 10에서 ConfigMap으로 JSON을 주입할 준비
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+      searchNamespace: ALL
+      folder: /tmp/dashboards
+    datasources:
+      enabled: false  # datasource는 위 values로만 관리

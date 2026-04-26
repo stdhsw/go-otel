@@ -1,0 +1,22 @@
+# tempo (single-binary) values override
+# 차트 기본값은 helm show values grafana/tempo --version 1.24.3 로 확인.
+# 여기에는 기본값에서 변경하거나 명시적으로 지정할 키만 작성한다.
+
+tempo:
+  # 익명 사용 통계 전송 비활성화 (실습 환경)
+  reportingEnabled: false
+
+  # 이 프로젝트는 OpenTelemetry 만 사용하므로 receiver 를 OTLP 로만 한정한다.
+  # (기본값에는 jaeger / opencensus 도 함께 켜져 있다)
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: "0.0.0.0:4317"   # OTel Collector → Tempo (gRPC)
+          # 후일 OTel Collector 에서 traces 를 push 하는 엔드포인트
+        http:
+          endpoint: "0.0.0.0:4318"   # OTel Collector → Tempo (HTTP)
+
+# 실습용이므로 영구 저장은 비활성화 (파드 재시작 시 trace 소실 — 학습 목적에 충분)
+persistence:
+  enabled: false
